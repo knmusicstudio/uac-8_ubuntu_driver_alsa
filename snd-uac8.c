@@ -44,8 +44,14 @@ MODULE_LICENSE("GPL v2");
 #define UAC8_CAP_CHANNELS	18
 
 #define UAC8_BUFFER_FRAMES_MAX	32768
+#define UAC8_PERIOD_FRAMES_MIN	32
+#define UAC8_PERIOD_FRAMES_MAX	4096
 #define UAC8_PERIODS_MIN	2
 #define UAC8_PERIODS_MAX	64
+
+#define UAC8_RATES		(SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000 | \
+				 SNDRV_PCM_RATE_88200 | SNDRV_PCM_RATE_96000 | \
+				 SNDRV_PCM_RATE_176400 | SNDRV_PCM_RATE_192000)
 
 #define UAC8_CTRL_TIMEOUT_MS	1000
 #define UAC8_MAX_ERRORS		32
@@ -89,7 +95,7 @@ struct uac8_stream {
 	unsigned int buffer_size;
 	unsigned int period_size;
 
-	/* Protected by chip->mutex */
+	/* Protected by chip->mutex (read locklessly via READ_ONCE in hw_rule) */
 	unsigned int hw_rate;
 
 	atomic_t notify_busy;
@@ -154,9 +160,9 @@ static int uac8_ctrl_out(struct uac8 *chip, u8 reqtype, u8 req, u16 value,
 			      value, index, buf, len, UAC8_CTRL_TIMEOUT_MS);
 	kfree(buf);
 	if (ret < 0)
-		dev_dbg(&udev->dev,
-			"ctrl req=0x%02x type=0x%02x val=0x%04x idx=0x%04x: %d\n",
-			req, reqtype, value, index, ret);
+		dev_warn(&udev->dev,
+			 "ctrl req=0x%02x type=0x%02x val=0x%04x idx=0x%04x: %d\n",
+			 req, reqtype, value, index, ret);
 	return ret;
 }
 
@@ -188,6 +194,7 @@ static int uac8_configure_hw(struct uac8 *chip, unsigned int rate, int alt)
 	uac8_ctrl_out(chip, 0x21, 0x01, 0x0100, 0x2900, &clk_sel, 1);
 	uac8_ctrl_out(chip, 0x21, 0x01, 0x0100, 0x2500, &rate_le, 4);
 	uac8_ctrl_out(chip, 0x21, 0x01, 0x0100, 0x2800, &rate_le, 4);
+	msleep(20);
 
 	uac8_ctrl_out(chip, 0x21, 0x01, 0x0100, 0x2900, zero2, 2);
 	uac8_ctrl_out(chip, 0x21, 0x01, 0x0200, 0x2900, zero2, 2);
@@ -602,7 +609,7 @@ static const struct snd_pcm_hw_constraint_list uac8_rate_list = {
 };
 
 static const unsigned int uac8_periods_list[] = {
-	32, 64, 128, 256, 512, 1024, 2048
+	32, 64, 128, 256, 512, 1024, 2048, 4096
 };
 static const struct snd_pcm_hw_constraint_list uac8_period_sizes = {
 	.list = uac8_periods_list,
@@ -614,18 +621,37 @@ static const struct snd_pcm_hardware uac8_pcm_hw = {
 		SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER |
 		SNDRV_PCM_INFO_BATCH | SNDRV_PCM_INFO_JOINT_DUPLEX,
 	.formats = SNDRV_PCM_FMTBIT_S32_LE,
-	.rates = SNDRV_PCM_RATE_KNOT,
+	.rates = UAC8_RATES,
 	.rate_min = 44100,
 	.rate_max = 192000,
 	.channels_min = 1,
 	.channels_max = UAC8_PLAY_CHANNELS,
 	.buffer_bytes_max = UAC8_BUFFER_FRAMES_MAX * UAC8_SAMPLE_BYTES *
 			    UAC8_PHYS_CHANNELS,
-	.period_bytes_min = 32 * UAC8_SAMPLE_BYTES,
-	.period_bytes_max = 2048 * UAC8_SAMPLE_BYTES * UAC8_PHYS_CHANNELS,
+	.period_bytes_min = UAC8_PERIOD_FRAMES_MIN * UAC8_SAMPLE_BYTES,
+	.period_bytes_max = UAC8_PERIOD_FRAMES_MAX * UAC8_SAMPLE_BYTES *
+			    UAC8_PHYS_CHANNELS,
 	.periods_min = UAC8_PERIODS_MIN,
 	.periods_max = UAC8_PERIODS_MAX,
 };
+
+static int uac8_hw_rule_rate(struct snd_pcm_hw_params *params,
+			     struct snd_pcm_hw_rule *rule)
+{
+	struct uac8_stream *other = rule->private;
+	unsigned int rate = READ_ONCE(other->hw_rate);
+	struct snd_interval t;
+
+	if (!rate)
+		return 0;
+
+	t.min = rate;
+	t.max = rate;
+	t.openmin = 0;
+	t.openmax = 0;
+	t.integer = 1;
+	return snd_interval_refine(hw_param_interval(params, rule->var), &t);
+}
 
 static void uac8_wait_idle(struct uac8_stream *s)
 {
@@ -654,20 +680,18 @@ static int uac8_pcm_open(struct snd_pcm_substream *ss)
 	rt->hw.channels_max = s->max_ch;
 	rt->hw.buffer_bytes_max = UAC8_BUFFER_FRAMES_MAX * UAC8_SAMPLE_BYTES *
 				  s->max_ch;
-	rt->hw.period_bytes_max = 2048 * UAC8_SAMPLE_BYTES * s->max_ch;
+	rt->hw.period_bytes_max = UAC8_PERIOD_FRAMES_MAX * UAC8_SAMPLE_BYTES *
+				  s->max_ch;
 
 	err = snd_pcm_hw_constraint_list(rt, 0, SNDRV_PCM_HW_PARAM_RATE,
 					 &uac8_rate_list);
 	if (err < 0)
 		goto out;
 
-	if (other->hw_rate) {
-		err = snd_pcm_hw_constraint_minmax(rt, SNDRV_PCM_HW_PARAM_RATE,
-						   other->hw_rate,
-						   other->hw_rate);
-		if (err < 0)
-			goto out;
-	}
+	err = snd_pcm_hw_rule_add(rt, 0, SNDRV_PCM_HW_PARAM_RATE,
+				  uac8_hw_rule_rate, other, -1);
+	if (err < 0)
+		goto out;
 
 	err = snd_pcm_hw_constraint_list(rt, 0, SNDRV_PCM_HW_PARAM_PERIOD_SIZE,
 					 &uac8_period_sizes);
@@ -712,7 +736,7 @@ static int uac8_pcm_close(struct snd_pcm_substream *ss)
 	spin_unlock_irqrestore(&chip->lock, flags);
 	uac8_wait_idle(s);
 
-	s->hw_rate = 0;
+	WRITE_ONCE(s->hw_rate, 0);
 	if (!chip->stream[0].substream && !chip->stream[1].substream)
 		uac8_stop_engine(chip);
 
@@ -735,7 +759,7 @@ static int uac8_pcm_hw_params(struct snd_pcm_substream *ss,
 	else if (other->hw_rate && other->hw_rate != rate)
 		err = -EBUSY;
 	else
-		s->hw_rate = rate;
+		WRITE_ONCE(s->hw_rate, rate);
 	mutex_unlock(&chip->mutex);
 	return err;
 }
@@ -746,7 +770,7 @@ static int uac8_pcm_hw_free(struct snd_pcm_substream *ss)
 	struct uac8_stream *s = uac8_stream_of(chip, ss);
 
 	mutex_lock(&chip->mutex);
-	s->hw_rate = 0;
+	WRITE_ONCE(s->hw_rate, 0);
 	mutex_unlock(&chip->mutex);
 	return 0;
 }
@@ -1004,7 +1028,7 @@ static int uac8_probe(struct usb_interface *intf,
 	}
 
 	dev_info(&intf->dev,
-		 "ZOOM UAC-8 ready: playback %dch / capture %dch (44.1k-192k, 32-2048 frames)\n",
+		 "ZOOM UAC-8 ready: playback %dch / capture %dch (44.1k-192k, 32-4096 frames)\n",
 		 UAC8_PLAY_CHANNELS, UAC8_CAP_CHANNELS);
 	return 0;
 
