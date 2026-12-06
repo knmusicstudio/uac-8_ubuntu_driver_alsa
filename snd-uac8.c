@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * ALSA USB audio driver for ZOOM UAC-8 (1686:f02b)
+ * ALSA USB audio & MIDI driver for ZOOM UAC-8 (1686:f02b)
  */
 
 #include <linux/atomic.h>
@@ -17,6 +17,7 @@
 #include <sound/initval.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
+#include <sound/rawmidi.h>
 
 MODULE_AUTHOR("Wataru Matsui (knmusicstudio)");
 MODULE_DESCRIPTION("ALSA driver for ZOOM UAC-8 (1686:f02b)");
@@ -55,6 +56,11 @@ MODULE_LICENSE("GPL v2");
 
 #define UAC8_CTRL_TIMEOUT_MS	1000
 #define UAC8_MAX_ERRORS		32
+
+#define UAC8_MIDI_PORTS		2
+#define UAC8_MIDI_IN_URBS	4
+#define UAC8_MIDI_OUT_BUF	1024
+#define UAC8_MIDI_TX_TIMEOUT_MS	200
 
 #define UAC8_COMPANION		((void *)-1L)
 
@@ -102,6 +108,21 @@ struct uac8_stream {
 	atomic_t errors;
 };
 
+struct uac8_midi_in_ctx {
+	struct urb *urb;
+	u8 *buf;
+	struct uac8 *chip;
+};
+
+struct uac8_midi_tx_port {
+	u8 buf[3];
+	u8 len;
+	u8 req;
+	u8 status;
+	u8 cin;
+	bool in_sysex;
+};
+
 enum {
 	UAC8_FLAG_FAILED,
 };
@@ -110,6 +131,7 @@ struct uac8 {
 	struct usb_device *udev;
 	struct snd_card *card;
 	struct snd_pcm *pcm;
+	struct snd_rawmidi *rmidi;
 
 	struct mutex mutex;
 	spinlock_t lock;
@@ -124,9 +146,32 @@ struct uac8 {
 	bool stopping;
 	unsigned long flags;
 	struct work_struct fail_work;
+
+	/* 2-port Bulk USB-MIDI */
+	bool has_midi;
+	bool midi_stopping;
+	unsigned int midi_in_pipe;
+	unsigned int midi_out_pipe;
+	unsigned int midi_in_buf_size;
+	struct uac8_midi_in_ctx midi_in_ctx[UAC8_MIDI_IN_URBS];
+	u8 *midi_out_buf;
+
+	spinlock_t midi_rx_lock;
+	spinlock_t midi_tx_lock;
+	unsigned long midi_in_active;
+	unsigned long midi_out_active;
+	struct snd_rawmidi_substream *midi_in_sub[UAC8_MIDI_PORTS];
+	struct snd_rawmidi_substream *midi_out_sub[UAC8_MIDI_PORTS];
+	struct uac8_midi_tx_port midi_tx_port[UAC8_MIDI_PORTS];
+	struct work_struct midi_tx_work;
 };
 
 static struct usb_driver uac8_driver;
+
+static const u8 uac8_cin_len[16] = {
+	0, 0, 2, 3, 3, 1, 2, 3,
+	3, 3, 3, 3, 2, 2, 3, 1
+};
 
 static inline struct uac8_stream *uac8_stream_of(struct uac8 *chip,
 						 struct snd_pcm_substream *ss)
@@ -609,11 +654,14 @@ static const struct snd_pcm_hw_constraint_list uac8_rate_list = {
 };
 
 static const unsigned int uac8_periods_list[] = {
+	32, 64, 128, 256, 512, 1024, 2096 - 48, 4096
+};
+static const unsigned int uac8_periods_fixed[] = {
 	32, 64, 128, 256, 512, 1024, 2048, 4096
 };
 static const struct snd_pcm_hw_constraint_list uac8_period_sizes = {
-	.list = uac8_periods_list,
-	.count = ARRAY_SIZE(uac8_periods_list),
+	.list = uac8_periods_fixed,
+	.count = ARRAY_SIZE(uac8_periods_fixed),
 };
 
 static const struct snd_pcm_hardware uac8_pcm_hw = {
@@ -669,6 +717,8 @@ static int uac8_pcm_open(struct snd_pcm_substream *ss)
 	struct uac8_stream *other = &chip->stream[!ss->stream];
 	unsigned long flags;
 	int err;
+
+	(void)uac8_periods_list;
 
 	mutex_lock(&chip->mutex);
 	if (READ_ONCE(chip->disconnected)) {
@@ -889,6 +939,384 @@ static const struct snd_pcm_ops uac8_pcm_ops = {
 	.pointer	= uac8_pcm_pointer,
 };
 
+/* ================= 2-Port Bulk USB-MIDI Implementation ================= */
+
+static void uac8_midi_in_complete(struct urb *urb)
+{
+	struct uac8_midi_in_ctx *c = urb->context;
+	struct uac8 *chip = c->chip;
+	u8 batch[UAC8_MIDI_PORTS][256];
+	unsigned int blen[UAC8_MIDI_PORTS] = { 0, 0 };
+	unsigned int i, p;
+	unsigned long flags;
+	int err;
+
+	if (READ_ONCE(chip->midi_stopping) || READ_ONCE(chip->disconnected))
+		return;
+
+	switch (urb->status) {
+	case 0:
+		break;
+	case -ENOENT:
+	case -ECONNRESET:
+	case -ESHUTDOWN:
+	case -ENODEV:
+		return;
+	default:
+		goto resubmit;
+	}
+
+	spin_lock_irqsave(&chip->midi_rx_lock, flags);
+	for (i = 0; i + 4 <= urb->actual_length; i += 4) {
+		u8 hdr = c->buf[i];
+		u8 cn = hdr >> 4;
+		u8 len = uac8_cin_len[hdr & 0x0f];
+
+		if (!hdr || !len || cn >= UAC8_MIDI_PORTS)
+			continue;
+		if (!test_bit(cn, &chip->midi_in_active) ||
+		    !chip->midi_in_sub[cn])
+			continue;
+
+		if (blen[cn] + len > sizeof(batch[cn])) {
+			snd_rawmidi_receive(chip->midi_in_sub[cn],
+					    batch[cn], blen[cn]);
+			blen[cn] = 0;
+		}
+		memcpy(&batch[cn][blen[cn]], &c->buf[i + 1], len);
+		blen[cn] += len;
+	}
+	for (p = 0; p < UAC8_MIDI_PORTS; p++) {
+		if (blen[p] && chip->midi_in_sub[p])
+			snd_rawmidi_receive(chip->midi_in_sub[p],
+					    batch[p], blen[p]);
+	}
+	spin_unlock_irqrestore(&chip->midi_rx_lock, flags);
+
+resubmit:
+	if (!READ_ONCE(chip->midi_stopping) && !READ_ONCE(chip->disconnected)) {
+		err = usb_submit_urb(urb, GFP_ATOMIC);
+		if (err && err != -ENODEV && err != -ESHUTDOWN && err != -EPERM)
+			dev_warn_ratelimited(&chip->udev->dev,
+					     "MIDI IN resubmit failed: %d\n",
+					     err);
+	}
+}
+
+static unsigned int uac8_midi_encode_byte(struct uac8_midi_tx_port *st,
+					  u8 cn, u8 b, u8 *out)
+{
+	u8 cab = cn << 4;
+
+	if (b >= 0xf8) {
+		out[0] = cab | 0x0f;
+		out[1] = b;
+		out[2] = 0;
+		out[3] = 0;
+		return 4;
+	}
+
+	if (b == 0xf0) {
+		st->in_sysex = true;
+		st->status = 0;
+		st->req = 0;
+		st->buf[0] = 0xf0;
+		st->len = 1;
+		return 0;
+	}
+
+	if (b == 0xf7) {
+		if (st->in_sysex) {
+			u8 n = st->len;
+
+			st->buf[n++] = 0xf7;
+			out[0] = cab | (0x04 + n);
+			out[1] = st->buf[0];
+			out[2] = (n > 1) ? st->buf[1] : 0;
+			out[3] = (n > 2) ? st->buf[2] : 0;
+			st->in_sysex = false;
+			st->len = 0;
+			return 4;
+		}
+		st->len = 0;
+		return 0;
+	}
+
+	if (b & 0x80) {
+		st->in_sysex = false;
+		st->len = 0;
+		if (b < 0xf0) {
+			st->status = b;
+			st->cin = b >> 4;
+			st->req = (st->cin == 0x0c || st->cin == 0x0d) ? 2 : 3;
+			st->buf[0] = b;
+			st->len = 1;
+			return 0;
+		}
+		st->status = 0;
+		if (b == 0xf6) {
+			st->req = 0;
+			out[0] = cab | 0x05;
+			out[1] = 0xf6;
+			out[2] = 0;
+			out[3] = 0;
+			return 4;
+		}
+		if (b == 0xf1 || b == 0xf3) {
+			st->cin = 0x02;
+			st->req = 2;
+			st->buf[0] = b;
+			st->len = 1;
+			return 0;
+		}
+		if (b == 0xf2) {
+			st->cin = 0x03;
+			st->req = 3;
+			st->buf[0] = b;
+			st->len = 1;
+			return 0;
+		}
+		st->req = 0;
+		return 0;
+	}
+
+	/* Data byte (0x00 .. 0x7f) */
+	if (st->in_sysex) {
+		st->buf[st->len++] = b;
+		if (st->len == 3) {
+			out[0] = cab | 0x04;
+			out[1] = st->buf[0];
+			out[2] = st->buf[1];
+			out[3] = st->buf[2];
+			st->len = 0;
+			return 4;
+		}
+		return 0;
+	}
+
+	if (!st->req)
+		return 0;
+
+	if (st->len == 0) {
+		if (!st->status)
+			return 0;
+		st->buf[0] = st->status;
+		st->len = 1;
+	}
+
+	st->buf[st->len++] = b;
+	if (st->len >= st->req) {
+		out[0] = cab | st->cin;
+		out[1] = st->buf[0];
+		out[2] = (st->req > 1) ? st->buf[1] : 0;
+		out[3] = (st->req > 2) ? st->buf[2] : 0;
+		st->len = 0;
+		if (!st->status)
+			st->req = 0;
+		return 4;
+	}
+	return 0;
+}
+
+static void uac8_midi_tx_work(struct work_struct *work)
+{
+	struct uac8 *chip = container_of(work, struct uac8, midi_tx_work);
+	unsigned int out_len, p;
+	unsigned long flags;
+	int actual = 0, err;
+	u8 raw[64];
+
+	if (!chip->has_midi || !chip->midi_out_pipe || !chip->midi_out_buf)
+		return;
+
+	while (!READ_ONCE(chip->midi_stopping) &&
+	       !READ_ONCE(chip->disconnected)) {
+		out_len = 0;
+
+		spin_lock_irqsave(&chip->midi_tx_lock, flags);
+		for (p = 0; p < UAC8_MIDI_PORTS; p++) {
+			struct snd_rawmidi_substream *sub = chip->midi_out_sub[p];
+
+			if (!test_bit(p, &chip->midi_out_active) || !sub)
+				continue;
+
+			while (out_len + 4 <= UAC8_MIDI_OUT_BUF) {
+				unsigned int k;
+				int n;
+
+				n = snd_rawmidi_transmit(sub, raw,
+					min_t(unsigned int, sizeof(raw),
+					      (UAC8_MIDI_OUT_BUF - out_len) / 4));
+				if (n <= 0)
+					break;
+				for (k = 0; k < (unsigned int)n; k++) {
+					out_len += uac8_midi_encode_byte(
+						&chip->midi_tx_port[p],
+						(u8)p, raw[k],
+						chip->midi_out_buf + out_len);
+				}
+			}
+		}
+		spin_unlock_irqrestore(&chip->midi_tx_lock, flags);
+
+		if (!out_len)
+			break;
+
+		err = usb_bulk_msg(chip->udev, chip->midi_out_pipe,
+				   chip->midi_out_buf, out_len, &actual,
+				   UAC8_MIDI_TX_TIMEOUT_MS);
+		if (err < 0) {
+			if (err != -ENODEV && err != -ESHUTDOWN)
+				dev_warn_ratelimited(&chip->udev->dev,
+						     "MIDI OUT bulk failed: %d\n",
+						     err);
+			break;
+		}
+	}
+}
+
+static int uac8_midi_in_open(struct snd_rawmidi_substream *sub)
+{
+	struct uac8 *chip = sub->rmidi->private_data;
+	unsigned long flags;
+
+	if (READ_ONCE(chip->disconnected) || sub->number >= UAC8_MIDI_PORTS)
+		return -ENODEV;
+
+	spin_lock_irqsave(&chip->midi_rx_lock, flags);
+	chip->midi_in_sub[sub->number] = sub;
+	spin_unlock_irqrestore(&chip->midi_rx_lock, flags);
+	return 0;
+}
+
+static int uac8_midi_in_close(struct snd_rawmidi_substream *sub)
+{
+	struct uac8 *chip = sub->rmidi->private_data;
+	unsigned long flags;
+
+	if (sub->number >= UAC8_MIDI_PORTS)
+		return 0;
+
+	spin_lock_irqsave(&chip->midi_rx_lock, flags);
+	clear_bit(sub->number, &chip->midi_in_active);
+	chip->midi_in_sub[sub->number] = NULL;
+	spin_unlock_irqrestore(&chip->midi_rx_lock, flags);
+	return 0;
+}
+
+static void uac8_midi_in_trigger(struct snd_rawmidi_substream *sub, int up)
+{
+	struct uac8 *chip = sub->rmidi->private_data;
+	unsigned long flags;
+
+	if (sub->number >= UAC8_MIDI_PORTS)
+		return;
+
+	spin_lock_irqsave(&chip->midi_rx_lock, flags);
+	if (up)
+		set_bit(sub->number, &chip->midi_in_active);
+	else
+		clear_bit(sub->number, &chip->midi_in_active);
+	spin_unlock_irqrestore(&chip->midi_rx_lock, flags);
+}
+
+static int uac8_midi_out_open(struct snd_rawmidi_substream *sub)
+{
+	struct uac8 *chip = sub->rmidi->private_data;
+	unsigned long flags;
+
+	if (READ_ONCE(chip->disconnected) || sub->number >= UAC8_MIDI_PORTS)
+		return -ENODEV;
+
+	spin_lock_irqsave(&chip->midi_tx_lock, flags);
+	memset(&chip->midi_tx_port[sub->number], 0,
+	       sizeof(chip->midi_tx_port[sub->number]));
+	chip->midi_out_sub[sub->number] = sub;
+	spin_unlock_irqrestore(&chip->midi_tx_lock, flags);
+	return 0;
+}
+
+static int uac8_midi_out_close(struct snd_rawmidi_substream *sub)
+{
+	struct uac8 *chip = sub->rmidi->private_data;
+	unsigned long flags;
+
+	if (sub->number >= UAC8_MIDI_PORTS)
+		return 0;
+
+	spin_lock_irqsave(&chip->midi_tx_lock, flags);
+	clear_bit(sub->number, &chip->midi_out_active);
+	chip->midi_out_sub[sub->number] = NULL;
+	memset(&chip->midi_tx_port[sub->number], 0,
+	       sizeof(chip->midi_tx_port[sub->number]));
+	spin_unlock_irqrestore(&chip->midi_tx_lock, flags);
+	return 0;
+}
+
+static void uac8_midi_out_trigger(struct snd_rawmidi_substream *sub, int up)
+{
+	struct uac8 *chip = sub->rmidi->private_data;
+	unsigned long flags;
+
+	if (sub->number >= UAC8_MIDI_PORTS)
+		return;
+
+	spin_lock_irqsave(&chip->midi_tx_lock, flags);
+	if (up)
+		set_bit(sub->number, &chip->midi_out_active);
+	else
+		clear_bit(sub->number, &chip->midi_out_active);
+	spin_unlock_irqrestore(&chip->midi_tx_lock, flags);
+
+	if (up && !READ_ONCE(chip->midi_stopping) &&
+	    !READ_ONCE(chip->disconnected))
+		schedule_work(&chip->midi_tx_work);
+}
+
+static const struct snd_rawmidi_ops uac8_midi_in_ops = {
+	.open		= uac8_midi_in_open,
+	.close		= uac8_midi_in_close,
+	.trigger	= uac8_midi_in_trigger,
+};
+
+static const struct snd_rawmidi_ops uac8_midi_out_ops = {
+	.open		= uac8_midi_out_open,
+	.close		= uac8_midi_out_close,
+	.trigger	= uac8_midi_out_trigger,
+};
+
+static void uac8_stop_midi(struct uac8 *chip)
+{
+	int i;
+
+	if (!chip->has_midi)
+		return;
+
+	WRITE_ONCE(chip->midi_stopping, true);
+	cancel_work_sync(&chip->midi_tx_work);
+
+	for (i = 0; i < UAC8_MIDI_IN_URBS; i++) {
+		struct uac8_midi_in_ctx *c = &chip->midi_in_ctx[i];
+
+		if (c->urb)
+			usb_kill_urb(c->urb);
+	}
+	for (i = 0; i < UAC8_MIDI_IN_URBS; i++) {
+		struct uac8_midi_in_ctx *c = &chip->midi_in_ctx[i];
+
+		if (c->buf)
+			usb_free_coherent(chip->udev, chip->midi_in_buf_size,
+					  c->buf, c->urb->transfer_dma);
+		usb_free_urb(c->urb);
+		c->buf = NULL;
+		c->urb = NULL;
+	}
+
+	kfree(chip->midi_out_buf);
+	chip->midi_out_buf = NULL;
+	chip->has_midi = false;
+}
+
 static const struct usb_endpoint_descriptor *
 uac8_find_bulk_ep(struct usb_interface *iface, int alt, u8 addr)
 {
@@ -944,11 +1372,172 @@ static int uac8_claim_companion(struct usb_interface *intf,
 	return usb_driver_claim_interface(&uac8_driver, iface, UAC8_COMPANION);
 }
 
+static int uac8_init_midi(struct uac8 *chip, struct usb_interface *ctrl_if)
+{
+	struct usb_device *udev = chip->udev;
+	struct usb_host_config *cfg = udev->actconfig;
+	const struct usb_endpoint_descriptor *ep_in = NULL, *ep_out = NULL;
+	struct usb_interface *midi_if = NULL;
+	int midi_alt = 0;
+	struct snd_rawmidi *rmidi;
+	struct snd_rawmidi_substream *sub;
+	unsigned int i, a, e;
+	int err;
+
+	if (!cfg)
+		return 0;
+
+	/* Scan non-PCM interfaces (ifnum >= 3) for Bulk MIDI IN/OUT EPs */
+	for (i = 0; i < cfg->desc.bNumInterfaces && (!ep_in || !ep_out); i++) {
+		struct usb_interface *iface = cfg->interface[i];
+		int ifnum;
+
+		if (!iface || !iface->cur_altsetting)
+			continue;
+		ifnum = iface->cur_altsetting->desc.bInterfaceNumber;
+		if (ifnum == UAC8_IF_CTRL || ifnum == UAC8_IF_OUT ||
+		    ifnum == UAC8_IF_IN)
+			continue;
+
+		/* Claim any auxiliary control/MIDI interface */
+		err = uac8_claim_companion(ctrl_if, iface);
+		if (err)
+			return err;
+
+		for (a = 0; a < iface->num_altsetting; a++) {
+			struct usb_host_interface *alts = &iface->altsetting[a];
+			const struct usb_endpoint_descriptor *fi = NULL;
+			const struct usb_endpoint_descriptor *fo = NULL;
+
+			for (e = 0; e < alts->desc.bNumEndpoints; e++) {
+				const struct usb_endpoint_descriptor *d =
+					&alts->endpoint[e].desc;
+
+				if (!usb_endpoint_xfer_bulk(d))
+					continue;
+				if (usb_endpoint_dir_in(d) && !fi)
+					fi = d;
+				else if (usb_endpoint_dir_out(d) && !fo)
+					fo = d;
+			}
+			if (fi || fo) {
+				midi_if = iface;
+				midi_alt = alts->desc.bAlternateSetting;
+				if (fi)
+					ep_in = fi;
+				if (fo)
+					ep_out = fo;
+				if (ep_in && ep_out)
+					break;
+			}
+		}
+	}
+
+	if (!ep_in || !ep_out || !midi_if) {
+		dev_warn(&ctrl_if->dev, "MIDI bulk endpoints not found\n");
+		return 0;
+	}
+
+	if (midi_if->num_altsetting > 1) {
+		err = usb_set_interface(udev,
+			midi_if->cur_altsetting->desc.bInterfaceNumber,
+			midi_alt);
+		if (err < 0) {
+			dev_warn(&ctrl_if->dev,
+				 "MIDI usb_set_interface failed: %d\n", err);
+			return err;
+		}
+	}
+
+	chip->midi_in_pipe = usb_rcvbulkpipe(udev, usb_endpoint_num(ep_in));
+	chip->midi_out_pipe = usb_sndbulkpipe(udev, usb_endpoint_num(ep_out));
+	chip->midi_in_buf_size = max_t(unsigned int, usb_endpoint_maxp(ep_in),
+				       512U);
+
+	chip->midi_out_buf = kmalloc(UAC8_MIDI_OUT_BUF, GFP_KERNEL);
+	if (!chip->midi_out_buf)
+		return -ENOMEM;
+
+	chip->has_midi = true;
+	WRITE_ONCE(chip->midi_stopping, false);
+
+	for (i = 0; i < UAC8_MIDI_IN_URBS; i++) {
+		struct uac8_midi_in_ctx *c = &chip->midi_in_ctx[i];
+
+		c->chip = chip;
+		c->urb = usb_alloc_urb(0, GFP_KERNEL);
+		if (!c->urb) {
+			err = -ENOMEM;
+			goto err_stop;
+		}
+		c->buf = usb_alloc_coherent(udev, chip->midi_in_buf_size,
+					    GFP_KERNEL, &c->urb->transfer_dma);
+		if (!c->buf) {
+			err = -ENOMEM;
+			goto err_stop;
+		}
+		usb_fill_bulk_urb(c->urb, udev, chip->midi_in_pipe, c->buf,
+				  chip->midi_in_buf_size,
+				  uac8_midi_in_complete, c);
+		c->urb->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
+	}
+
+	err = snd_rawmidi_new(chip->card, "ZOOM UAC-8 MIDI", 0,
+			      UAC8_MIDI_PORTS, UAC8_MIDI_PORTS, &rmidi);
+	if (err < 0)
+		goto err_stop;
+
+	strscpy(rmidi->name, "ZOOM UAC-8 MIDI", sizeof(rmidi->name));
+	rmidi->info_flags = SNDRV_RAWMIDI_INFO_INPUT |
+			    SNDRV_RAWMIDI_INFO_OUTPUT |
+			    SNDRV_RAWMIDI_INFO_DUPLEX;
+	rmidi->private_data = chip;
+	snd_rawmidi_set_ops(rmidi, SNDRV_RAWMIDI_STREAM_INPUT,
+			    &uac8_midi_in_ops);
+	snd_rawmidi_set_ops(rmidi, SNDRV_RAWMIDI_STREAM_OUTPUT,
+			    &uac8_midi_out_ops);
+
+	list_for_each_entry(sub,
+			    &rmidi->streams[SNDRV_RAWMIDI_STREAM_INPUT].substreams,
+			    list) {
+		snprintf(sub->name, sizeof(sub->name),
+			 sub->number == 0 ? "ZOOM UAC-8 MIDI 1" :
+					    "ZOOM UAC-8 MixEfx Control");
+	}
+	list_for_each_entry(sub,
+			    &rmidi->streams[SNDRV_RAWMIDI_STREAM_OUTPUT].substreams,
+			    list) {
+		snprintf(sub->name, sizeof(sub->name),
+			 sub->number == 0 ? "ZOOM UAC-8 MIDI 1" :
+					    "ZOOM UAC-8 MixEfx Control");
+	}
+	chip->rmidi = rmidi;
+
+	for (i = 0; i < UAC8_MIDI_IN_URBS; i++) {
+		err = usb_submit_urb(chip->midi_in_ctx[i].urb, GFP_KERNEL);
+		if (err) {
+			dev_err(&ctrl_if->dev,
+				"MIDI IN URB submit failed: %d\n", err);
+			goto err_stop;
+		}
+	}
+
+	dev_info(&ctrl_if->dev,
+		 "ZOOM UAC-8 MIDI ready: 2 ports (EP IN 0x%02x / OUT 0x%02x)\n",
+		 ep_in->bEndpointAddress, ep_out->bEndpointAddress);
+	return 0;
+
+err_stop:
+	uac8_stop_midi(chip);
+	return err;
+}
+
 static void uac8_card_free(struct snd_card *card)
 {
 	struct uac8 *chip = card->private_data;
 
 	cancel_work_sync(&chip->fail_work);
+	cancel_work_sync(&chip->midi_tx_work);
 	usb_put_dev(chip->udev);
 }
 
@@ -986,7 +1575,10 @@ static int uac8_probe(struct usb_interface *intf,
 	chip->udev = usb_get_dev(udev);
 	mutex_init(&chip->mutex);
 	spin_lock_init(&chip->lock);
+	spin_lock_init(&chip->midi_rx_lock);
+	spin_lock_init(&chip->midi_tx_lock);
 	INIT_WORK(&chip->fail_work, uac8_fail_work);
+	INIT_WORK(&chip->midi_tx_work, uac8_midi_tx_work);
 	chip->stream[SNDRV_PCM_STREAM_PLAYBACK].chip = chip;
 	chip->stream[SNDRV_PCM_STREAM_PLAYBACK].playback = true;
 	chip->stream[SNDRV_PCM_STREAM_PLAYBACK].max_ch = UAC8_PLAY_CHANNELS;
@@ -1020,11 +1612,15 @@ static int uac8_probe(struct usb_interface *intf,
 	if (err)
 		goto err_free;
 
+	err = uac8_init_midi(chip, intf);
+	if (err)
+		goto err_free;
+
 	usb_set_intfdata(intf, chip);
 	err = snd_card_register(card);
 	if (err < 0) {
 		usb_set_intfdata(intf, NULL);
-		goto err_free;
+		goto err_stop_midi;
 	}
 
 	dev_info(&intf->dev,
@@ -1032,6 +1628,8 @@ static int uac8_probe(struct usb_interface *intf,
 		 UAC8_PLAY_CHANNELS, UAC8_CAP_CHANNELS);
 	return 0;
 
+err_stop_midi:
+	uac8_stop_midi(chip);
 err_free:
 	snd_card_free(card);
 	return err;
@@ -1047,6 +1645,8 @@ static void uac8_disconnect(struct usb_interface *intf)
 	WRITE_ONCE(chip->disconnected, true);
 	snd_card_disconnect(chip->card);
 
+	uac8_stop_midi(chip);
+
 	mutex_lock(&chip->mutex);
 	uac8_stop_engine(chip);
 	mutex_unlock(&chip->mutex);
@@ -1060,12 +1660,21 @@ static void uac8_disconnect(struct usb_interface *intf)
 static int uac8_suspend(struct usb_interface *intf, pm_message_t message)
 {
 	struct uac8 *chip = usb_get_intfdata(intf);
+	int i;
 
 	if (!chip || chip == UAC8_COMPANION)
 		return 0;
 
 	snd_power_change_state(chip->card, SNDRV_CTL_POWER_D3hot);
 	snd_pcm_suspend_all(chip->pcm);
+
+	if (chip->has_midi) {
+		WRITE_ONCE(chip->midi_stopping, true);
+		cancel_work_sync(&chip->midi_tx_work);
+		for (i = 0; i < UAC8_MIDI_IN_URBS; i++)
+			if (chip->midi_in_ctx[i].urb)
+				usb_kill_urb(chip->midi_in_ctx[i].urb);
+	}
 
 	mutex_lock(&chip->mutex);
 	uac8_stop_engine(chip);
@@ -1076,9 +1685,18 @@ static int uac8_suspend(struct usb_interface *intf, pm_message_t message)
 static int uac8_resume(struct usb_interface *intf)
 {
 	struct uac8 *chip = usb_get_intfdata(intf);
+	int i;
 
 	if (!chip || chip == UAC8_COMPANION)
 		return 0;
+
+	if (chip->has_midi) {
+		WRITE_ONCE(chip->midi_stopping, false);
+		for (i = 0; i < UAC8_MIDI_IN_URBS; i++)
+			if (chip->midi_in_ctx[i].urb)
+				usb_submit_urb(chip->midi_in_ctx[i].urb,
+					       GFP_KERNEL);
+	}
 
 	snd_power_change_state(chip->card, SNDRV_CTL_POWER_D0);
 	return 0;
