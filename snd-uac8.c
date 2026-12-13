@@ -244,6 +244,12 @@ static int uac8_configure_hw(struct uac8 *chip, unsigned int rate, int alt)
 
 
 
+	uac8_ctrl_out(chip, 0x01, 0x0B, alt, UAC8_IF_OUT, NULL, 0);
+	uac8_ctrl_out(chip, 0x01, 0x0B, alt, UAC8_IF_IN, NULL, 0);
+	uac8_ctrl_out(chip, 0x02, 0x01, 0x0000, UAC8_EP_OUT, NULL, 0);
+	uac8_ctrl_out(chip, 0x02, 0x01, 0x0000, UAC8_EP_IN, NULL, 0);
+	uac8_ctrl_out(chip, 0x01, 0x0B, alt, UAC8_IF_OUT, NULL, 0);
+	uac8_ctrl_out(chip, 0x01, 0x0B, alt, UAC8_IF_IN, NULL, 0);
 	if (uac8_dev_gone(chip))
 		return -ENODEV;
 
